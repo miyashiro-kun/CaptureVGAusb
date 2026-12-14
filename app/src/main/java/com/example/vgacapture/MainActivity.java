@@ -2,6 +2,9 @@ package com.example.vgacapture;
 
 import android.Manifest;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.graphics.PorterDuff;
 import android.hardware.usb.UsbDevice;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceCallback;
@@ -13,12 +16,16 @@ import android.media.AudioTrack;
 import android.media.MediaRecorder;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.Gravity;
+import android.view.PixelCopy;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -37,6 +44,7 @@ public class MainActivity extends AppCompatActivity {
 
     private ICameraHelper helper;
     private SurfaceView preview;
+    private ImageView ambientBg;
     private TextView status;
     private int videoW = 16, videoH = 9;
 
@@ -44,6 +52,17 @@ public class MainActivity extends AppCompatActivity {
     private Thread audioThread;
     private volatile boolean audioRunning;
     private boolean started;
+
+    private final Handler ambientHandler = new Handler(Looper.getMainLooper());
+    private Bitmap ambientSmallBitmap;
+
+    private final Runnable ambientTask = new Runnable() {
+        @Override
+        public void run() {
+            updateAmbientFromPreview();
+            ambientHandler.postDelayed(this, 150);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -60,6 +79,7 @@ public class MainActivity extends AppCompatActivity {
         setContentView(R.layout.activity_main);
         hideSystemUi();
 
+        ambientBg = findViewById(R.id.ambientBg);
         preview = findViewById(R.id.preview);
         status = findViewById(R.id.status);
         audioManager = getSystemService(AudioManager.class);
@@ -68,11 +88,17 @@ public class MainActivity extends AppCompatActivity {
                 (v, l, t, r, b, ol, ot, or, ob) -> v.post(this::fitPreview));
 
         preview.getHolder().addCallback(new SurfaceHolder.Callback() {
-            @Override public void surfaceCreated(SurfaceHolder holder) {
+            @Override
+            public void surfaceCreated(SurfaceHolder holder) {
                 if (helper != null) helper.addSurface(holder.getSurface(), false);
             }
-            @Override public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) { }
-            @Override public void surfaceDestroyed(SurfaceHolder holder) {
+
+            @Override
+            public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {
+            }
+
+            @Override
+            public void surfaceDestroyed(SurfaceHolder holder) {
                 if (helper != null) helper.removeSurface(holder.getSurface());
             }
         });
@@ -99,7 +125,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (hasFocus) hideSystemUi();   // bar muncul lagi setelah dialog, jadi sembunyikan ulang
+        if (hasFocus) hideSystemUi(); // bar muncul lagi setelah dialog, jadi sembunyikan ulang
     }
 
     /** Jaga rasio gambar asli supaya tidak gepeng. */
@@ -120,6 +146,7 @@ public class MainActivity extends AppCompatActivity {
         super.onStart();
         started = true;
         startCapture();
+        startAmbientLoop();
     }
 
     @Override
@@ -144,11 +171,52 @@ public class MainActivity extends AppCompatActivity {
     protected void onStop() {
         super.onStop();
         started = false;
+        stopAmbientLoop();
         audioManager.unregisterAudioDeviceCallback(audioCallback);
         stopAudio();
         if (helper != null) {
             helper.release();
             helper = null;
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (ambientSmallBitmap != null && !ambientSmallBitmap.isRecycled()) {
+            ambientSmallBitmap.recycle();
+            ambientSmallBitmap = null;
+        }
+    }
+
+    // ---------- AMBIENT LIGHT ----------
+
+    private void startAmbientLoop() {
+        ambientHandler.removeCallbacks(ambientTask);
+        ambientHandler.postDelayed(ambientTask, 200);
+    }
+
+    private void stopAmbientLoop() {
+        ambientHandler.removeCallbacks(ambientTask);
+    }
+
+    private void updateAmbientFromPreview() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
+        if (preview == null || ambientBg == null || !preview.getHolder().getSurface().isValid()) return;
+        if (preview.getWidth() <= 0 || preview.getHeight() <= 0) return;
+
+        if (ambientSmallBitmap == null) {
+            ambientSmallBitmap = Bitmap.createBitmap(32, 18, Bitmap.Config.ARGB_8888);
+        }
+
+        try {
+            PixelCopy.request(preview, ambientSmallBitmap, copyResult -> {
+                if (copyResult == PixelCopy.SUCCESS && ambientBg != null) {
+                    ambientBg.setColorFilter(Color.argb(70, 0, 0, 0), PorterDuff.Mode.DARKEN);
+                    ambientBg.setImageBitmap(ambientSmallBitmap);
+                }
+            }, ambientHandler);
+        } catch (IllegalArgumentException ignored) {
         }
     }
 
@@ -160,12 +228,18 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private final AudioDeviceCallback audioCallback = new AudioDeviceCallback() {
-        @Override public void onAudioDevicesAdded(AudioDeviceInfo[] added) {
+        @Override
+        public void onAudioDevicesAdded(AudioDeviceInfo[] added) {
             for (AudioDeviceInfo d : added) {
-                if (isUsbInput(d)) { startAudio(d); return; }
+                if (isUsbInput(d)) {
+                    startAudio(d);
+                    return;
+                }
             }
         }
-        @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] removed) {
+
+        @Override
+        public void onAudioDevicesRemoved(AudioDeviceInfo[] removed) {
             for (AudioDeviceInfo d : removed) {
                 if (isUsbInput(d)) stopAudio();
             }
@@ -212,7 +286,7 @@ public class MainActivity extends AppCompatActivity {
 
             record.startRecording();
             track.play();
-            byte[] data = new byte[1920];   // 10 ms
+            byte[] data = new byte[1920]; // 10 ms
             while (audioRunning) {
                 int n = record.read(data, 0, data.length);
                 if (n < 0) break;
@@ -230,7 +304,10 @@ public class MainActivity extends AppCompatActivity {
     private void stopAudio() {
         audioRunning = false;
         if (audioThread != null) {
-            try { audioThread.join(500); } catch (InterruptedException ignored) { }
+            try {
+                audioThread.join(500);
+            } catch (InterruptedException ignored) {
+            }
             audioThread = null;
         }
     }
@@ -263,19 +340,23 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private final ICameraHelper.StateCallback stateCallback = new ICameraHelper.StateCallback() {
-        @Override public void onAttach(UsbDevice device) {
+        @Override
+        public void onAttach(UsbDevice device) {
             helper.selectDevice(device);
         }
 
-        @Override public void onDeviceOpen(UsbDevice device, boolean isFirstOpen) {
+        @Override
+        public void onDeviceOpen(UsbDevice device, boolean isFirstOpen) {
             helper.openCamera();
         }
 
-        @Override public void onCameraOpen(UsbDevice device) {
+        @Override
+        public void onCameraOpen(UsbDevice device) {
             try {
                 Size size = pickSize(helper.getSupportedSizeList());
                 if (size != null) helper.setPreviewSize(size);
-            } catch (Exception ignored) { }
+            } catch (Exception ignored) {
+            }
             helper.startPreview();
             helper.addSurface(preview.getHolder().getSurface(), false);
             Size now = helper.getPreviewSize();
@@ -290,13 +371,22 @@ public class MainActivity extends AppCompatActivity {
             });
         }
 
-        @Override public void onCameraClose(UsbDevice device) {
+        @Override
+        public void onCameraClose(UsbDevice device) {
             if (helper != null) helper.removeSurface(preview.getHolder().getSurface());
             runOnUiThread(() -> status.setVisibility(View.VISIBLE));
         }
 
-        @Override public void onDeviceClose(UsbDevice device) { }
-        @Override public void onDetach(UsbDevice device) { }
-        @Override public void onCancel(UsbDevice device) { }
+        @Override
+        public void onDeviceClose(UsbDevice device) {
+        }
+
+        @Override
+        public void onDetach(UsbDevice device) {
+        }
+
+        @Override
+        public void onCancel(UsbDevice device) {
+        }
     };
 }
