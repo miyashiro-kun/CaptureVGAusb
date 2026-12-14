@@ -432,4 +432,3 @@ public class MainActivity extends AppCompatActivity {
         }
     };
 }
-```[cite: 1]
