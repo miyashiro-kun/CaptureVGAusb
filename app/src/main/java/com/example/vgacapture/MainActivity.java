@@ -5,6 +5,8 @@ import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.PorterDuff;
+import android.graphics.RenderEffect;
+import android.graphics.Shader;
 import android.hardware.usb.UsbDevice;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceCallback;
@@ -55,12 +57,13 @@ public class MainActivity extends AppCompatActivity {
 
     private final Handler ambientHandler = new Handler(Looper.getMainLooper());
     private Bitmap ambientSmallBitmap;
+    private Bitmap ambientSmoothedBitmap;
 
     private final Runnable ambientTask = new Runnable() {
         @Override
         public void run() {
             updateAmbientFromPreview();
-            ambientHandler.postDelayed(this, 150);
+            ambientHandler.postDelayed(this, 180);
         }
     };
 
@@ -187,11 +190,16 @@ public class MainActivity extends AppCompatActivity {
             ambientSmallBitmap.recycle();
             ambientSmallBitmap = null;
         }
+        if (ambientSmoothedBitmap != null && !ambientSmoothedBitmap.isRecycled()) {
+            ambientSmoothedBitmap.recycle();
+            ambientSmoothedBitmap = null;
+        }
     }
 
     // ---------- AMBIENT LIGHT ----------
 
     private void startAmbientLoop() {
+        applyAmbientRenderEffect();
         ambientHandler.removeCallbacks(ambientTask);
         ambientHandler.postDelayed(ambientTask, 200);
     }
@@ -200,20 +208,54 @@ public class MainActivity extends AppCompatActivity {
         ambientHandler.removeCallbacks(ambientTask);
     }
 
+    private void applyAmbientRenderEffect() {
+        if (ambientBg == null) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ambientBg.setRenderEffect(
+                    RenderEffect.createBlurEffect(45f, 45f, Shader.TileMode.CLAMP));
+        }
+    }
+
+    private Bitmap smoothUpscale(Bitmap src, int targetW, int targetH) {
+        Bitmap step1 = Bitmap.createScaledBitmap(src, targetW / 2, targetH / 2, true);
+        Bitmap result = Bitmap.createScaledBitmap(step1, targetW, targetH, true);
+        if (step1 != src && !step1.isRecycled()) {
+            step1.recycle();
+        }
+        return result;
+    }
+
     private void updateAmbientFromPreview() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
         if (preview == null || ambientBg == null || !preview.getHolder().getSurface().isValid()) return;
         if (preview.getWidth() <= 0 || preview.getHeight() <= 0) return;
 
-        if (ambientSmallBitmap == null) {
-            ambientSmallBitmap = Bitmap.createBitmap(32, 18, Bitmap.Config.ARGB_8888);
+        final int capW = 160;
+        final int capH = 90;
+        if (ambientSmallBitmap == null
+                || ambientSmallBitmap.getWidth() != capW
+                || ambientSmallBitmap.getHeight() != capH) {
+            if (ambientSmallBitmap != null && !ambientSmallBitmap.isRecycled()) {
+                ambientSmallBitmap.recycle();
+            }
+            ambientSmallBitmap = Bitmap.createBitmap(capW, capH, Bitmap.Config.ARGB_8888);
         }
 
         try {
             PixelCopy.request(preview, ambientSmallBitmap, copyResult -> {
-                if (copyResult == PixelCopy.SUCCESS && ambientBg != null) {
-                    ambientBg.setColorFilter(Color.argb(70, 0, 0, 0), PorterDuff.Mode.DARKEN);
-                    ambientBg.setImageBitmap(ambientSmallBitmap);
+                if (copyResult == PixelCopy.SUCCESS && ambientBg != null && ambientSmallBitmap != null) {
+                    ambientBg.setColorFilter(Color.argb(75, 0, 0, 0), PorterDuff.Mode.DARKEN);
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        ambientBg.setImageBitmap(ambientSmallBitmap);
+                    } else {
+                        Bitmap nextSmoothed = smoothUpscale(ambientSmallBitmap, 320, 180);
+                        Bitmap oldSmoothed = ambientSmoothedBitmap;
+                        ambientSmoothedBitmap = nextSmoothed;
+                        ambientBg.setImageBitmap(nextSmoothed);
+                        if (oldSmoothed != null && oldSmoothed != nextSmoothed && !oldSmoothed.isRecycled()) {
+                            oldSmoothed.recycle();
+                        }
+                    }
                 }
             }, ambientHandler);
         } catch (IllegalArgumentException ignored) {
@@ -390,3 +432,4 @@ public class MainActivity extends AppCompatActivity {
         }
     };
 }
+```[cite: 1]
