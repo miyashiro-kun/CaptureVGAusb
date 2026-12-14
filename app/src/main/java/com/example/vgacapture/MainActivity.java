@@ -367,9 +367,9 @@ public class MainActivity extends AppCompatActivity {
         return best > 0 ? best : s.fps;
     }
 
-    /** Urutan prioritas: MJPEG, fps tertinggi, 720p, lalu resolusi terbesar (maks 1080p). */
+    /** Urutan prioritas: MJPEG, fps tertinggi, 720p, lalu resolusi terbesar. */
     private static long score(Size s) {
-        if (s.width > 1920 || s.height > 1080) return 0;
+        if (s.width > 2560 || s.height > 1440) return 0;
         long mjpeg = s.type == 7 ? 1 : 0;
         long hd = (s.width == 1280 && s.height == 720) ? 1 : 0;
         return mjpeg * 1_000_000_000L + maxFps(s) * 10_000_000L
