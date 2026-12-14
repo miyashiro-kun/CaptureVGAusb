@@ -3,14 +3,29 @@ package com.example.vgacapture;
 import android.Manifest;
 import android.content.pm.PackageManager;
 import android.hardware.usb.UsbDevice;
+import android.media.AudioAttributes;
+import android.media.AudioDeviceCallback;
+import android.media.AudioDeviceInfo;
+import android.media.AudioFormat;
+import android.media.AudioManager;
+import android.media.AudioRecord;
+import android.media.AudioTrack;
+import android.media.MediaRecorder;
+import android.os.Build;
 import android.os.Bundle;
+import android.view.Gravity;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 
 import com.herohan.uvcapp.CameraHelper;
 import com.herohan.uvcapp.ICameraHelper;
@@ -23,20 +38,34 @@ public class MainActivity extends AppCompatActivity {
     private ICameraHelper helper;
     private SurfaceView preview;
     private TextView status;
+    private int videoW = 16, videoH = 9;
+
+    private AudioManager audioManager;
+    private Thread audioThread;
+    private volatile boolean audioRunning;
+    private boolean started;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        setContentView(R.layout.activity_main);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // Pakai juga area notch / punch-hole
+        if (Build.VERSION.SDK_INT >= 28) {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            getWindow().setAttributes(lp);
+        }
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        setContentView(R.layout.activity_main);
         hideSystemUi();
 
         preview = findViewById(R.id.preview);
         status = findViewById(R.id.status);
+        audioManager = getSystemService(AudioManager.class);
 
-        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
-        }
+        ((View) preview.getParent()).addOnLayoutChangeListener(
+                (v, l, t, r, b, ol, ot, or, ob) -> v.post(this::fitPreview));
 
         preview.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override public void surfaceCreated(SurfaceHolder holder) {
@@ -47,43 +76,190 @@ public class MainActivity extends AppCompatActivity {
                 if (helper != null) helper.removeSurface(holder.getSurface());
             }
         });
+
+        if (!hasPermissions()) {
+            requestPermissions(new String[]{
+                    Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO}, 1);
+        }
+    }
+
+    private boolean hasPermissions() {
+        return checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
     }
 
     private void hideSystemUi() {
-        getWindow().getDecorView().setSystemUiVisibility(
-                View.SYSTEM_UI_FLAG_FULLSCREEN
-                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                        | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                        | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        WindowInsetsControllerCompat c =
+                WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+        c.setSystemBarsBehavior(
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        c.hide(WindowInsetsCompat.Type.systemBars());
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) hideSystemUi();   // bar muncul lagi setelah dialog, jadi sembunyikan ulang
+    }
+
+    /** Jaga rasio gambar asli supaya tidak gepeng. */
+    private void fitPreview() {
+        View parent = (View) preview.getParent();
+        int w = parent.getWidth(), h = parent.getHeight();
+        if (w == 0 || h == 0) return;
+        if ((long) w * videoH > (long) h * videoW) w = h * videoW / videoH;
+        else h = w * videoH / videoW;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) preview.getLayoutParams();
+        if (lp.width != w || lp.height != h) {
+            preview.setLayoutParams(new FrameLayout.LayoutParams(w, h, Gravity.CENTER));
+        }
     }
 
     @Override
     protected void onStart() {
         super.onStart();
+        started = true;
+        startCapture();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (!hasPermissions()) {
+            status.setText("Izinkan Kamera dan Mikrofon di Setelan > Aplikasi > VGA Capture");
+        } else if (started) {
+            startCapture();
+        }
+    }
+
+    private void startCapture() {
+        if (helper != null || !hasPermissions()) return;
         helper = new CameraHelper();
         helper.setStateCallback(stateCallback);
+        // Langsung terpanggil juga untuk perangkat yang sudah tercolok
+        audioManager.registerAudioDeviceCallback(audioCallback, null);
     }
 
     @Override
     protected void onStop() {
         super.onStop();
+        started = false;
+        audioManager.unregisterAudioDeviceCallback(audioCallback);
+        stopAudio();
         if (helper != null) {
             helper.release();
             helper = null;
         }
     }
 
-    /** Pilih resolusi: prioritas MJPEG 1280x720, jika tidak ada pakai ukuran pertama. */
-    private Size pickSize(List<Size> list) {
-        if (list == null || list.isEmpty()) return null;
-        Size fallback = null;
-        for (Size s : list) {
-            if (s.width == 1280 && s.height == 720) {
-                if (s.type == 7) return s;          // 7 = MJPEG
-                if (fallback == null) fallback = s;
+    // ---------- AUDIO ----------
+
+    private static boolean isUsbInput(AudioDeviceInfo d) {
+        return d.isSource() && (d.getType() == AudioDeviceInfo.TYPE_USB_DEVICE
+                || d.getType() == AudioDeviceInfo.TYPE_USB_HEADSET);
+    }
+
+    private final AudioDeviceCallback audioCallback = new AudioDeviceCallback() {
+        @Override public void onAudioDevicesAdded(AudioDeviceInfo[] added) {
+            for (AudioDeviceInfo d : added) {
+                if (isUsbInput(d)) { startAudio(d); return; }
             }
         }
-        return fallback != null ? fallback : list.get(0);
+        @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] removed) {
+            for (AudioDeviceInfo d : removed) {
+                if (isUsbInput(d)) stopAudio();
+            }
+        }
+    };
+
+    private static boolean contains(int[] values, int x) {
+        for (int v : values) if (v == x) return true;
+        return false;
+    }
+
+    private void startAudio(AudioDeviceInfo device) {
+        stopAudio();
+        // Chip MS2109 mengaku 96kHz mono, padahal datanya 48kHz stereo
+        boolean ms2109 = contains(device.getSampleRates(), 96000)
+                && device.getChannelCounts().length == 1 && device.getChannelCounts()[0] == 1;
+        audioRunning = true;
+        audioThread = new Thread(() -> playAudio(device, ms2109));
+        audioThread.start();
+    }
+
+    @SuppressWarnings("MissingPermission")
+    private void playAudio(AudioDeviceInfo device, boolean ms2109) {
+        AudioRecord record = null;
+        AudioTrack track = null;
+        try {
+            int inRate = ms2109 ? 96000 : 48000;
+            int inMask = ms2109 ? AudioFormat.CHANNEL_IN_MONO : AudioFormat.CHANNEL_IN_STEREO;
+            int enc = AudioFormat.ENCODING_PCM_16BIT;
+            int inBuf = AudioRecord.getMinBufferSize(inRate, inMask, enc) * 2;
+            record = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    inRate, inMask, enc, inBuf);
+            record.setPreferredDevice(device);
+
+            int outBuf = AudioTrack.getMinBufferSize(48000, AudioFormat.CHANNEL_OUT_STEREO, enc);
+            track = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA).build())
+                    .setAudioFormat(new AudioFormat.Builder().setSampleRate(48000)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                            .setEncoding(enc).build())
+                    .setBufferSizeInBytes(outBuf)
+                    .build();
+
+            record.startRecording();
+            track.play();
+            byte[] data = new byte[1920];   // 10 ms
+            while (audioRunning) {
+                int n = record.read(data, 0, data.length);
+                if (n < 0) break;
+                track.write(data, 0, n);
+            }
+        } catch (Exception e) {
+            runOnUiThread(() -> Toast.makeText(this,
+                    "Audio gagal: " + e.getMessage(), Toast.LENGTH_LONG).show());
+        } finally {
+            if (record != null) record.release();
+            if (track != null) track.release();
+        }
+    }
+
+    private void stopAudio() {
+        audioRunning = false;
+        if (audioThread != null) {
+            try { audioThread.join(500); } catch (InterruptedException ignored) { }
+            audioThread = null;
+        }
+    }
+
+    // ---------- VIDEO ----------
+
+    private static int maxFps(Size s) {
+        int best = 0;
+        if (s.fpsList != null) {
+            for (int f : s.fpsList) if (f <= 60 && f > best) best = f;
+        }
+        return best > 0 ? best : s.fps;
+    }
+
+    /** Urutan prioritas: MJPEG, fps tertinggi, 720p, lalu resolusi terbesar (maks 1080p). */
+    private static long score(Size s) {
+        if (s.width > 1920 || s.height > 1080) return 0;
+        long mjpeg = s.type == 7 ? 1 : 0;
+        long hd = (s.width == 1280 && s.height == 720) ? 1 : 0;
+        return mjpeg * 1_000_000_000L + maxFps(s) * 10_000_000L
+                + hd * 5_000_000L + (long) s.width * s.height;
+    }
+
+    private Size pickSize(List<Size> list) {
+        if (list == null || list.isEmpty()) return null;
+        Size best = list.get(0);
+        for (Size s : list) if (score(s) > score(best)) best = s;
+        // fps harus diisi eksplisit, kalau tidak dipakai fps bawaan (sering 30)
+        return new Size(best.type, best.width, best.height, maxFps(best), best.fpsList);
     }
 
     private final ICameraHelper.StateCallback stateCallback = new ICameraHelper.StateCallback() {
@@ -102,7 +278,16 @@ public class MainActivity extends AppCompatActivity {
             } catch (Exception ignored) { }
             helper.startPreview();
             helper.addSurface(preview.getHolder().getSurface(), false);
-            runOnUiThread(() -> status.setVisibility(View.GONE));
+            Size now = helper.getPreviewSize();
+            runOnUiThread(() -> {
+                status.setVisibility(View.GONE);
+                if (now == null) return;
+                videoW = now.width;
+                videoH = now.height;
+                fitPreview();
+                Toast.makeText(MainActivity.this, now.width + "x" + now.height + " @ " + now.fps
+                        + (now.type == 7 ? " MJPEG" : " YUY2"), Toast.LENGTH_LONG).show();
+            });
         }
 
         @Override public void onCameraClose(UsbDevice device) {
