@@ -85,6 +85,8 @@ public class MainActivity extends AppCompatActivity {
         ambientBg = findViewById(R.id.ambientBg);
         preview = findViewById(R.id.preview);
         status = findViewById(R.id.status);
+        status.setText("Silakan hubungkan perangkat USB OTG / HDMI Capture");
+        status.setVisibility(View.VISIBLE);
         audioManager = getSystemService(AudioManager.class);
 
         ((View) preview.getParent()).addOnLayoutChangeListener(
@@ -157,6 +159,7 @@ public class MainActivity extends AppCompatActivity {
         super.onRequestPermissionsResult(code, permissions, results);
         if (!hasPermissions()) {
             status.setText("Izinkan Kamera dan Mikrofon di Setelan > Aplikasi > VGA Capture");
+            status.setVisibility(View.VISIBLE);
         } else if (started) {
             startCapture();
         }
@@ -416,15 +419,26 @@ public class MainActivity extends AppCompatActivity {
         @Override
         public void onCameraClose(UsbDevice device) {
             if (helper != null) helper.removeSurface(preview.getHolder().getSurface());
-            runOnUiThread(() -> status.setVisibility(View.VISIBLE));
+            runOnUiThread(() -> {
+                status.setText("Silakan hubungkan perangkat USB OTG / HDMI Capture");
+                status.setVisibility(View.VISIBLE);
+            });
         }
 
         @Override
         public void onDeviceClose(UsbDevice device) {
+            runOnUiThread(() -> {
+                status.setText("Perangkat USB terputus. Silakan hubungkan kembali USB OTG / HDMI Capture");
+                status.setVisibility(View.VISIBLE);
+            });
         }
 
         @Override
         public void onDetach(UsbDevice device) {
+            runOnUiThread(() -> {
+                status.setText("Silakan hubungkan perangkat USB OTG / HDMI Capture");
+                status.setVisibility(View.VISIBLE);
+            });
         }
 
         @Override
